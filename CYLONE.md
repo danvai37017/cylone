@@ -8,9 +8,10 @@ This repo contains the modified TurboWarp frontend used by Cylone.
 
 Cylone modifies `src/lib/cloud-provider.js` to support:
 
-- WebRTC peer-to-peer data channels for cloud-variable updates.
+- WebSocket-based cloud-variable communication, used by default.
+- Optional WebRTC peer-to-peer data channels for cloud-variable updates, enabled by the player through Cylone's settings.
 - WebSocket signaling for establishing peer connections.
-- WebSocket-based cloud-variable communication when peer data channels are unavailable.
+- Rooms where some players use WebRTC and others don't, with updates sent directly where possible and relayed otherwise.
 - Peer connection management and reconnection handling.
 
 ## Original Project

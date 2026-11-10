@@ -8,6 +8,21 @@ const anonymizeUsername = username => {
     return username;
 };
 
+// Cylone: direct WebRTC connections share each player's IP address with the others, so they
+// are only used when the player turns them on (the cylone_webrtc cookie set by Cylone's page,
+// or setDirect() while playing). Otherwise everything goes through the WebSocket relay.
+const directFromCookie = () => {
+    try {
+        return /(?:^|; )cylone_webrtc=on(?:;|$)/.test(document.cookie);
+    } catch (e) {
+        return false;
+    }
+};
+
+// A direct connection that isn't open by then is given up, and that peer stays on the relay.
+// This also covers peers that ignore our offer because they have direct connections off.
+const DIRECT_TIMEOUT = 15000;
+
 // ICE servers — STUN lets peers discover their public IP.
 // For users behind symmetric NAT we fall back to WebSocket automatically.
 const ICE_SERVERS = [
@@ -35,6 +50,11 @@ class CloudProvider {
 
         // Our own peer ID assigned by the server
         this.myPeerId = null;
+
+        // Everyone else in the room, whether or not we have a direct connection to them
+        this.roomPeers = new Set();
+
+        this.direct = directFromCookie();
 
         this.openConnection();
 
@@ -73,7 +93,12 @@ class CloudProvider {
 
     onOpen () {
         this.connectionAttempts = 1;
-        this.writeToServer('handshake');
+        // Always to the server itself: it's how we join the room
+        this.connection.send(JSON.stringify({
+            method: 'handshake',
+            user: this.username,
+            project_id: this.projectId
+        }));
         log.info('Successfully connected to clouddata server.');
 
         this.queuedData.forEach(data => this.sendCloudData(data));
@@ -81,6 +106,9 @@ class CloudProvider {
     }
 
     onClose (e) {
+        // The server gives us a new peer ID when we reconnect, so start over with everyone
+        this.closeAllPeers();
+        this.roomPeers.clear();
         if (e && e.code === 4002) {
             log.info('Cloud username is invalid. Not reconnecting.');
             this.onInvalidUsername();
@@ -123,17 +151,20 @@ class CloudProvider {
 
             if (data.action === 'room_peers') {
                 // We just joined — initiate offers to everyone already in the room
-                data.peers.forEach(peerId => this.createOffer(peerId));
+                data.peers.forEach(peerId => this.roomPeers.add(peerId));
+                this.connectDirect();
                 return;
             }
 
             if (data.action === 'peer_joined') {
-                // A new peer joined — they will send us an offer, just wait
+                // A new peer joined — they will send us an offer if they use direct connections
+                this.roomPeers.add(data.peerId);
                 log.info(`Peer joined room: ${data.peerId}`);
                 return;
             }
 
             if (data.action === 'peer_left') {
+                this.roomPeers.delete(data.peerId);
                 this.closePeer(data.peerId);
                 return;
             }
@@ -168,6 +199,14 @@ class CloudProvider {
     createPeerConnection (peerId) {
         const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
         this.peerConnections[peerId] = pc;
+        // ICE candidates that arrive before the other side's description is set
+        pc.pendingCandidates = [];
+        pc.giveUpTimer = window.setTimeout(() => {
+            if (this.peerConnections[peerId] === pc && !this.dataChannels[peerId]) {
+                log.info(`No direct connection with ${peerId}, using the relay`);
+                this.closePeer(peerId);
+            }
+        }, DIRECT_TIMEOUT);
 
         pc.onicecandidate = (e) => {
             if (e.candidate) {
@@ -181,7 +220,8 @@ class CloudProvider {
 
         pc.onconnectionstatechange = () => {
             log.info(`Peer ${peerId} connection state: ${pc.connectionState}`);
-            if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+            if ((pc.connectionState === 'failed' || pc.connectionState === 'disconnected') &&
+                this.peerConnections[peerId] === pc) {
                 this.closePeer(peerId);
             }
         };
@@ -211,6 +251,16 @@ class CloudProvider {
 
     async handleOffer (data) {
         const peerId = data.from;
+        // With direct connections off, ignore the offer; the other side gives up and uses the relay
+        if (!this.direct) return;
+        const existing = this.peerConnections[peerId];
+        if (existing) {
+            // Both sides offered at once. The lower peer ID's offer wins.
+            if (existing.signalingState === 'have-local-offer' &&
+                this.myPeerId && this.myPeerId < peerId) return;
+            // Otherwise it's our offer that loses, or an old connection the other side has replaced
+            this.closePeer(peerId);
+        }
         const pc = this.createPeerConnection(peerId);
 
         // The answering side receives the data channel
@@ -220,6 +270,7 @@ class CloudProvider {
 
         try {
             await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
+            this.addPendingCandidates(pc);
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             this.sendSignal({ action: 'answer', to: peerId, answer });
@@ -233,6 +284,7 @@ class CloudProvider {
         if (!pc) return;
         try {
             await pc.setRemoteDescription(new RTCSessionDescription(data.answer));
+            this.addPendingCandidates(pc);
         } catch (e) {
             log.error(`Error handling answer from ${data.from}: ${e}`);
         }
@@ -241,11 +293,48 @@ class CloudProvider {
     async handleIceCandidate (data) {
         const pc = this.peerConnections[data.from];
         if (!pc) return;
+        if (!pc.remoteDescription) {
+            pc.pendingCandidates.push(data.candidate);
+            return;
+        }
         try {
             await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
         } catch (e) {
             log.error(`Error adding ICE candidate from ${data.from}: ${e}`);
         }
+    }
+
+    addPendingCandidates (pc) {
+        const candidates = pc.pendingCandidates;
+        pc.pendingCandidates = [];
+        candidates.forEach(candidate => {
+            pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(e => {
+                log.error(`Error adding ICE candidate: ${e}`);
+            });
+        });
+    }
+
+    // Offer a direct connection to everyone in the room we aren't already connected to
+    connectDirect () {
+        if (!this.direct) return;
+        this.roomPeers.forEach(peerId => {
+            if (!this.peerConnections[peerId]) this.createOffer(peerId);
+        });
+    }
+
+    /**
+     * Turn direct WebRTC connections on or off while the project is running.
+     * Cylone's page calls this when the player changes the setting.
+     * @param {boolean} on Whether to use direct connections
+     */
+    setDirect (on) {
+        this.direct = !!on;
+        if (this.direct) this.connectDirect();
+        else this.closeAllPeers();
+    }
+
+    closeAllPeers () {
+        Object.keys(this.peerConnections).forEach(peerId => this.closePeer(peerId));
     }
 
     setupDataChannel (peerId, dc) {
@@ -256,7 +345,7 @@ class CloudProvider {
 
         dc.onclose = () => {
             log.info(`Data channel closed with peer ${peerId}`);
-            delete this.dataChannels[peerId];
+            if (this.dataChannels[peerId] === dc) delete this.dataChannels[peerId];
         };
 
         dc.onerror = (e) => {
@@ -282,6 +371,7 @@ class CloudProvider {
             delete this.dataChannels[peerId];
         }
         if (this.peerConnections[peerId]) {
+            window.clearTimeout(this.peerConnections[peerId].giveUpTimer);
             this.peerConnections[peerId].close();
             delete this.peerConnections[peerId];
         }
@@ -298,25 +388,25 @@ class CloudProvider {
         }
     }
 
-    _sendCloudData (data) {
-        const openChannels = Object.values(this.dataChannels).filter(
-            dc => dc.readyState === 'open'
-        );
-
-        if (openChannels.length > 0) {
-            // Send directly to all peers via data channel (no server hop)
-            openChannels.forEach(dc => {
-                try {
-                    dc.send(data.trim()); // data channels don't need the \n delimiter
-                } catch (e) {
-                    log.error(`Data channel send error: ${e}`);
-                }
-            });
-        } else {
-            // No data channels open yet — fall back to WebSocket relay
-            if (this.connection && this.connection.readyState === WebSocket.OPEN) {
-                this.connection.send(`${data}\n`);
+    _sendCloudData (msg) {
+        // Peers with a direct connection get the message straight away (no server hop)
+        const direct = [];
+        Object.keys(this.dataChannels).forEach(peerId => {
+            const dc = this.dataChannels[peerId];
+            if (dc.readyState !== 'open') return;
+            try {
+                dc.send(JSON.stringify(msg));
+                direct.push(peerId);
+            } catch (e) {
+                log.error(`Data channel send error: ${e}`);
             }
+        });
+
+        // Everyone else gets it through the WebSocket relay, which skips the peers above
+        if (direct.length === this.roomPeers.size && direct.length > 0) return;
+        if (this.connection && this.connection.readyState === WebSocket.OPEN) {
+            const relayed = direct.length ? Object.assign({}, msg, {skip: direct}) : msg;
+            this.connection.send(`${JSON.stringify(relayed)}\n`);
         }
     }
 
@@ -348,11 +438,10 @@ class CloudProvider {
         if (dataNewName) msg.new_name = dataNewName;
         if (typeof dataValue !== 'undefined' && dataValue !== null) msg.value = dataValue;
 
-        const dataToWrite = JSON.stringify(msg);
         if (this.connection && this.connection.readyState === WebSocket.OPEN) {
-            this.sendCloudData(dataToWrite);
+            this.sendCloudData(msg);
         } else if (msg.method === 'create' || msg.method === 'delete' || msg.method === 'rename') {
-            this.queuedData.push(dataToWrite);
+            this.queuedData.push(msg);
         }
     }
 
@@ -374,7 +463,7 @@ class CloudProvider {
 
     requestCloseConnection () {
         // Close all peer connections cleanly
-        Object.keys(this.peerConnections).forEach(peerId => this.closePeer(peerId));
+        this.closeAllPeers();
 
         if (this.connection &&
             this.connection.readyState !== WebSocket.CLOSING &&
@@ -395,6 +484,7 @@ class CloudProvider {
         this.peerConnections = {};
         this.dataChannels = {};
         this.myPeerId = null;
+        this.roomPeers = new Set();
         if (this._connectionTimeout) {
             clearTimeout(this._connectionTimeout);
             this._connectionTimeout = null;
